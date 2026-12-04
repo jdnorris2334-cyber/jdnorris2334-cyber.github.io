@@ -296,6 +296,21 @@ async function apiUpdateCollectionLot(id,patch){
   return collectionRowToLot(await r.json());
 }
 
+// ── FanGraphs API (Netlify Database) ──────────────────────────────────────────
+// Source of truth for scouting rankings. A POST is a full snapshot from the latest
+// CSV export and replaces every row server-side, so a player who drops off the list
+// (e.g. after an MLB debut) actually disappears instead of lingering at an old rank.
+async function apiListFangraphs(){
+  const r=await fetch("/api/fangraphs");
+  if(!r.ok) throw new Error("fangraphs fetch failed");
+  return await r.json();
+}
+async function apiReplaceFangraphs(rows){
+  const r=await fetch("/api/fangraphs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rows})});
+  if(!r.ok) throw new Error("fangraphs import failed");
+  return await r.json();
+}
+
 // ── Price history API (Netlify Database) ─────────────────────────────────────
 // DB rows are one kept comp per row; lineItems/history snapshots are re-derived
 // client-side from those rows via aggregateKeptComps (see below), grouped by pulledAt.
@@ -1006,43 +1021,93 @@ function StatcastTab({statcast,bios,onImportStatcast,autoFilter,onJump}){
 }
 
 // ── FANGRAPHS TAB ─────────────────────────────────────────────────────────────
-function FangraphsTab({fg,onImport,onJump,autoFilter}){
+// Future (second) grade out of a FanGraphs "present/future" scale string like "45/60";
+// falls back to parsing the value directly for single-number fields like FV.
+const gradeVal=s=>{
+  if(s==null||s==="")return null;
+  const parts=String(s).split("/");
+  const n=parseFloat(parts[parts.length-1]);
+  return isNaN(n)?null:n;
+};
+function FangraphsTab({fg,importing,onImport,onJump,autoFilter}){
   const [search,setSearch]=useState("");
   const [filterOrg,setFilterOrg]=useState("");
   const [filterPos,setFilterPos]=useState("");
+  const [filterFv,setFilterFv]=useState("");
+  const [filterCs,setFilterCs]=useState("");
   const [sortBy,setSortBy]=useState("rk");
+  const [sortDir,setSortDir]=useState("asc");
   const orgs=useMemo(()=>[...new Set(fg.map(p=>p.org))].filter(Boolean).sort(),[fg]);
+  const positions=useMemo(()=>[...new Set(fg.map(p=>p.pos))].filter(Boolean).sort(),[fg]);
+  const fvs=useMemo(()=>[...new Set(fg.map(p=>p.fv))].filter(Boolean).sort((a,b)=>(parseInt(b)||0)-(parseInt(a)||0)),[fg]);
+  const styles=useMemo(()=>[...new Set(fg.map(p=>p.cs))].filter(Boolean).sort(),[fg]);
 
   // Auto-filter when jumped from another tab
   useEffect(()=>{
     if(!autoFilter) return;
     setSearch(autoFilter);
   },[autoFilter]);
-  const positions=useMemo(()=>[...new Set(fg.map(p=>p.pos))].filter(Boolean).sort(),[fg]);
+
+  const COLS=[
+    {key:"rk",label:"RK"},
+    {key:"n",label:"NAME"},
+    {key:"pos",label:"POS"},
+    {key:"org",label:"ORG"},
+    {key:"age",label:"AGE"},
+    {key:"hit",label:"HIT"},
+    {key:"pwr_g",label:"GAME PWR"},
+    {key:"pwr_r",label:"RAW PWR"},
+    {key:"spd",label:"SPD"},
+    {key:"fld",label:"FLD"},
+    {key:"cs",label:"STYLE"},
+    {key:"fv",label:"FV"},
+  ];
+  const colValue=(p,key)=>{
+    if(key==="fv")return gradeVal(p.fv);
+    if(key==="hit"||key==="pwr_g"||key==="pwr_r"||key==="spd"||key==="fld")return gradeVal(p[key]);
+    return p[key];
+  };
+  const handleSort=key=>{
+    if(sortBy===key){setSortDir(d=>d==="asc"?"desc":"asc");}
+    else{setSortBy(key);setSortDir(key==="rk"||key==="n"?"asc":"desc");}
+  };
+
   const filtered=useMemo(()=>{
     let r=[...fg];
     if(search){const q=norm(search);r=r.filter(p=>norm(p.n).includes(q));}
     if(filterOrg)r=r.filter(p=>p.org===filterOrg);
     if(filterPos)r=r.filter(p=>p.pos===filterPos);
-    if(sortBy==="rk")r.sort((a,b)=>(a.rk||999)-(b.rk||999));
-    else if(sortBy==="fv")r.sort((a,b)=>(parseInt(b.fv)||0)-(parseInt(a.fv)||0));
-    else r.sort((a,b)=>(a.age||99)-(b.age||99));
+    if(filterFv)r=r.filter(p=>p.fv===filterFv);
+    if(filterCs)r=r.filter(p=>p.cs===filterCs);
+    r.sort((a,b)=>{
+      const av=colValue(a,sortBy),bv=colValue(b,sortBy);
+      let cmp;
+      if(typeof av==="string"||typeof bv==="string"){
+        cmp=norm(av||"").localeCompare(norm(bv||""));
+      }else{
+        const an=av==null?-Infinity:av,bn=bv==null?-Infinity:bv;
+        cmp=an-bn;
+      }
+      return sortDir==="asc"?cmp:-cmp;
+    });
     return r;
-  },[fg,search,filterOrg,filterPos,sortBy]);
+  },[fg,search,filterOrg,filterPos,filterFv,filterCs,sortBy,sortDir]);
+
   return e("div",{style:{padding:20}},
     e("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}},
       e("div",null,e("h2",{style:{fontFamily:"'Bebas Neue',sans-serif",fontSize:28,letterSpacing:3,color:"#fff",margin:0}},"FANGRAPHS RANKINGS"),e("p",{style:{color:"#555",fontSize:11,margin:0}},`${filtered.length} prospects`)),
       e("div",{style:{display:"flex",gap:8,flexWrap:"wrap"}},
-        e("button",{onClick:onImport,style:{padding:"7px 14px",background:"#141414",border:"1px solid #2a5a2a",borderRadius:6,color:"#4CAF50",fontSize:10,letterSpacing:1,cursor:"pointer"}},"↑ IMPORT NEW CSV"),
+        e("button",{onClick:onImport,disabled:importing,style:{padding:"7px 14px",background:"#141414",border:"1px solid #2a5a2a",borderRadius:6,color:"#4CAF50",fontSize:10,letterSpacing:1,cursor:importing?"default":"pointer",opacity:importing?0.6:1}},importing?"IMPORTING...":"↑ IMPORT NEW CSV"),
         e("input",{value:search,onChange:ev=>setSearch(ev.target.value),placeholder:"Search...",style:{background:"#111",border:"1px solid #1e1e1e",borderRadius:5,padding:"6px 10px",color:"#fff",fontSize:11,outline:"none",width:140}}),
         e("select",{value:filterOrg,onChange:ev=>setFilterOrg(ev.target.value),style:{background:"#111",border:"1px solid #1e1e1e",borderRadius:5,padding:"6px 8px",color:filterOrg?"#fff":"#555",fontSize:10,cursor:"pointer"}},e("option",{value:""},"All Orgs"),...orgs.map(o=>e("option",{key:o,value:o},o))),
         e("select",{value:filterPos,onChange:ev=>setFilterPos(ev.target.value),style:{background:"#111",border:"1px solid #1e1e1e",borderRadius:5,padding:"6px 8px",color:filterPos?"#fff":"#555",fontSize:10,cursor:"pointer"}},e("option",{value:""},"All Pos"),...positions.map(o=>e("option",{key:o,value:o},o))),
-        e("select",{value:sortBy,onChange:ev=>setSortBy(ev.target.value),style:{background:"#111",border:"1px solid #c62828",borderRadius:5,padding:"6px 8px",color:"#c62828",fontSize:10,cursor:"pointer"}},e("option",{value:"rk"},"FG Rank"),e("option",{value:"fv"},"FV Grade"),e("option",{value:"age"},"Age"))
+        e("select",{value:filterFv,onChange:ev=>setFilterFv(ev.target.value),style:{background:"#111",border:"1px solid #1e1e1e",borderRadius:5,padding:"6px 8px",color:filterFv?"#fff":"#555",fontSize:10,cursor:"pointer"}},e("option",{value:""},"All FV"),...fvs.map(o=>e("option",{key:o,value:o},o))),
+        e("select",{value:filterCs,onChange:ev=>setFilterCs(ev.target.value),style:{background:"#111",border:"1px solid #1e1e1e",borderRadius:5,padding:"6px 8px",color:filterCs?"#fff":"#555",fontSize:10,cursor:"pointer"}},e("option",{value:""},"All Styles"),...styles.map(o=>e("option",{key:o,value:o},o)))
       )
     ),
     e("div",{style:{overflowX:"auto"}},
       e("table",{style:{width:"100%",fontSize:11,minWidth:700}},
-        e("thead",null,e("tr",{style:{background:"#0d0d0d"}},["RK","NAME","POS","ORG","AGE","HIT","GAME PWR","RAW PWR","SPD","FLD","STYLE","FV"].map(h=>e("th",{key:h,style:{padding:"8px 10px",color:"#555",fontSize:9,letterSpacing:1,textAlign:"left",borderBottom:"1px solid #1a1a1a",whiteSpace:"nowrap"}},h)))),
+        e("thead",null,e("tr",{style:{background:"#0d0d0d"}},COLS.map(c=>e("th",{key:c.key,onClick:()=>handleSort(c.key),style:{padding:"8px 10px",color:sortBy===c.key?"#c62828":"#555",fontSize:9,letterSpacing:1,textAlign:"left",borderBottom:"1px solid #1a1a1a",whiteSpace:"nowrap",cursor:"pointer",userSelect:"none"}},c.label+(sortBy===c.key?(sortDir==="asc"?" ▲":" ▼"):""))))),
         e("tbody",null,filtered.map((p,i)=>e("tr",{key:i,style:{background:i%2===0?"transparent":"#080808"}},
           e("td",{style:{padding:"6px 10px",color:"#555",fontSize:10,borderBottom:"1px solid #111"}},p.rk?Math.round(p.rk):"—"),
           e("td",{style:{padding:"6px 10px",color:"#ddd",borderBottom:"1px solid #111",whiteSpace:"nowrap",fontWeight:600,cursor:"pointer"},onClick:()=>onJump&&onJump({...p,name:p.n}),onMouseEnter:ev=>ev.currentTarget.style.color="#4FC3F7",onMouseLeave:ev=>ev.currentTarget.style.color="#ddd"},p.n),
@@ -1058,6 +1123,143 @@ function FangraphsTab({fg,onImport,onJump,autoFilter}){
           e("td",{style:{padding:"6px 10px",borderBottom:"1px solid #111"}},e("span",{style:{color:fvColor(p.fv),fontWeight:700,fontSize:14}},p.fv||"—"))
         )))
       )
+    )
+  );
+}
+
+// ── TOP PROSPECTS (mobile-friendly price scanner) ──────────────────────────────
+// A compact, single-column view meant for checking prices on a phone at a card show:
+// pick either the FanGraphs Top 100 or one org's full list, then pull eBay's current
+// Raw/Base/Chrome/Auto price for every player on it with one tap.
+function TopProspectsTab({fg, clientId, clientSecret, tokenHealth}){
+  const [mode,setMode]=useState("top100"); // "top100" | "org"
+  const [org,setOrg]=useState("");
+  const [priceCache,setPriceCache]=useState({}); // normName -> {stats, pulledAt}
+  const [pulling,setPulling]=useState(false);
+  const [pullIdx,setPullIdx]=useState(0);
+  const [pullLog,setPullLog]=useState([]);
+  const [tokenError,setTokenError]=useState(null);
+
+  const orgs=useMemo(()=>[...new Set(fg.map(p=>p.org))].filter(Boolean).sort(),[fg]);
+  useEffect(()=>{ if(mode==="org" && !org && orgs.length) setOrg(orgs[0]); },[mode,orgs,org]);
+
+  // Players outside the FanGraphs Top 100 have no overall rank — fall back to FV grade
+  // so an org's unranked prospects still sort sensibly (best grade first).
+  const rankValue = p => p.rk!=null ? p.rk : 1000+(100-(parseInt(p.fv)||0));
+
+  const list = useMemo(()=>{
+    let r;
+    if(mode==="org"){
+      if(!org) return [];
+      r = fg.filter(p=>p.org===org);
+    }else{
+      r = fg.filter(p=>p.rk!=null);
+    }
+    return [...r].sort((a,b)=>rankValue(a)-rankValue(b)).slice(0,100);
+  },[fg,mode,org]);
+
+  // Restore any previously pulled prices so re-opening this tab doesn't lose them.
+  // Key bumped to v2 since older cached values were computed by pooling every parallel
+  // together instead of restricting to Base — that cache would show stale, inflated prices.
+  useEffect(()=>{
+    (async()=>{
+      try{
+        const stored = await store.get("milb-top-prospects-prices-v2");
+        if(stored?.value) setPriceCache(JSON.parse(stored.value));
+      }catch{}
+    })();
+  },[]);
+  const persistCache = next => { setPriceCache(next); store.set("milb-top-prospects-prices-v2", JSON.stringify(next)); };
+
+  const pullAll = async () => {
+    if(pulling || !list.length) return;
+    if(!clientId||!clientSecret){ setTokenError("no_credentials"); return; }
+    if(tokenHealth==="stale"||tokenHealth==="error"){ setTokenError("auth_failed"); return; }
+    setTokenError(null);
+    setPulling(true);
+    setPullLog([]);
+    let cache = {...priceCache};
+    for(let i=0;i<list.length;i++){
+      const p = list[i];
+      setPullIdx(i+1);
+      try{
+        const {rawComps} = await pullCardPrices(p.n, {clientId,clientSecret}, ()=>{});
+        // Matches the "Base" row of the full price breakdown on the Prices tab exactly —
+        // pooling every parallel together (as this used to) pulled numbered/refractor
+        // autos, which sell for far more, into what's supposed to be the plain base price.
+        const prices = rawComps.filter(c=>c.kept&&c.auto==="Auto"&&c.type==="Chrome"&&c.parallel==="Base"&&c.grade==="RAW").map(c=>c.price);
+        const stats = calcStats(prices);
+        cache = {...cache, [norm(p.n)]: {stats, pulledAt:new Date().toISOString()}};
+        persistCache(cache);
+        setPullLog(prev=>[...prev, stats ? `✓ ${p.n}: $${stats.median} (${stats.count})` : `○ ${p.n}: no raw base chrome auto comps`]);
+      }catch(err){
+        const isToken = !!err.tokenError;
+        setPullLog(prev=>[...prev, `✗ ${p.n}: ${isToken?"eBay auth error — stopped":err.message}`]);
+        if(isToken){ setTokenError("auth_failed"); break; }
+      }
+    }
+    setPulling(false);
+  };
+
+  const TOKEN_ERRORS = EBAY_TOKEN_ERRORS;
+
+  return e("div",{style:{padding:"16px 12px",maxWidth:520,margin:"0 auto"}},
+    e("div",{style:{marginBottom:14}},
+      e("h2",{style:{fontFamily:"'Bebas Neue',sans-serif",fontSize:26,letterSpacing:3,color:"#fff",margin:"0 0 2px"}},"TOP PROSPECTS"),
+      e("p",{style:{color:"#555",fontSize:11,margin:0}},"Raw · Base · Chrome · Auto eBay prices")
+    ),
+
+    // Mode toggle
+    e("div",{style:{display:"flex",gap:8,marginBottom:10}},
+      e("button",{onClick:()=>setMode("top100"),style:{flex:1,padding:"10px 8px",background:mode==="top100"?"#1a0000":"#141414",border:`1px solid ${mode==="top100"?"#c62828":"#2a2a2a"}`,borderRadius:7,color:mode==="top100"?"#fff":"#888",fontSize:12,letterSpacing:1,cursor:"pointer",fontWeight:600}},"TOP 100"),
+      e("button",{onClick:()=>setMode("org"),style:{flex:1,padding:"10px 8px",background:mode==="org"?"#1a0000":"#141414",border:`1px solid ${mode==="org"?"#c62828":"#2a2a2a"}`,borderRadius:7,color:mode==="org"?"#fff":"#888",fontSize:12,letterSpacing:1,cursor:"pointer",fontWeight:600}},"BY ORG")
+    ),
+    mode==="org" && e("select",{value:org,onChange:ev=>setOrg(ev.target.value),style:{width:"100%",background:"#111",border:"1px solid #1e1e1e",borderRadius:7,padding:"10px 8px",color:"#fff",fontSize:13,marginBottom:10}},
+      orgs.map(o=>e("option",{key:o,value:o},o))
+    ),
+
+    // Pull button + progress
+    e("button",{onClick:pullAll,disabled:pulling||!list.length,style:{width:"100%",padding:"13px 10px",background:pulling?"#141414":"#0a1a0a",border:`1px solid ${pulling?"#2a2a2a":"#1a3a1a"}`,borderRadius:8,color:pulling?"#555":"#4CAF50",fontSize:13,letterSpacing:1,fontWeight:700,cursor:pulling||!list.length?"default":"pointer",marginBottom:10}},
+      pulling ? `PULLING ${pullIdx}/${list.length}...` : `↻ PULL ${list.length} PRICE${list.length===1?"":"S"}`
+    ),
+
+    tokenError && TOKEN_ERRORS[tokenError] && e("div",{style:{background:"#1a0a00",border:"1px solid #6a3000",borderRadius:8,padding:12,marginBottom:10}},
+      e("p",{style:{fontFamily:"monospace",fontSize:10,color:"#FF9800",margin:"0 0 3px",letterSpacing:1}},TOKEN_ERRORS[tokenError].title),
+      e("p",{style:{fontSize:10,color:"#885500",margin:0,lineHeight:1.5}},TOKEN_ERRORS[tokenError].msg)
+    ),
+
+    pullLog.length>0 && e("div",{style:{background:"#080808",border:"1px solid #141414",borderRadius:8,padding:10,marginBottom:12,maxHeight:110,overflowY:"auto"}},
+      pullLog.slice().reverse().map((l,i)=>e("p",{key:i,style:{fontSize:9,color:l.startsWith("✗")?"#c62828":l.startsWith("✓")?"#4CAF50":"#555",margin:"1px 0",fontFamily:"monospace"}},l))
+    ),
+
+    // List
+    e("div",{style:{border:"1px solid #141414",borderRadius:8,overflow:"hidden"}},
+      list.length===0
+        ? e("p",{style:{padding:20,textAlign:"center",color:"#444",fontSize:12}}, mode==="org" ? "Pick an org to see its prospects." : "No ranked FanGraphs prospects loaded yet.")
+        : list.map((p,i)=>{
+            const entry = priceCache[norm(p.n)];
+            const isCurrent = pulling && pullIdx===i+1;
+            return e("div",{key:i,style:{display:"flex",alignItems:"center",gap:10,padding:"12px 10px",borderBottom:i<list.length-1?"1px solid #111":"none",background:isCurrent?"#0d1a0d":(i%2===0?"transparent":"#0a0a0a")}},
+              e("div",{style:{width:26,textAlign:"center",fontSize:12,color:"#555",fontWeight:700,flexShrink:0}}, p.rk?Math.round(p.rk):"—"),
+              e("div",{style:{flex:1,minWidth:0}},
+                e("div",{style:{fontSize:14,color:"#fff",fontWeight:600,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}, p.n),
+                e("div",{style:{fontSize:10,color:"#666",marginTop:1}}, `${p.org||"—"} · ${p.pos||"—"} · FV ${p.fv||"—"}`)
+              ),
+              e("div",{style:{textAlign:"right",flexShrink:0,minWidth:76}},
+                isCurrent
+                  ? e("span",{style:{fontSize:10,color:"#4FC3F7"}},"pulling…")
+                  : entry
+                    ? (entry.stats
+                        ? e(React.Fragment,null,
+                            e("div",{style:{fontSize:14,color:"#4CAF50",fontWeight:700}},`$${entry.stats.median}`),
+                            e("div",{style:{fontSize:9,color:"#444"}},`${entry.stats.count} sold`)
+                          )
+                        : e("span",{style:{fontSize:10,color:"#444"}},"no comps")
+                      )
+                    : e("span",{style:{fontSize:10,color:"#333"}},"—")
+              )
+            );
+          })
     )
   );
 }
@@ -1288,7 +1490,7 @@ async function pullCardPrices(playerName, credentials, onProgress){
 
     const auto   = isAuto(title) ? "Auto" : "Non-Auto";
     const type   = cardType(title);
-    const parallel = detectParallel(title);
+    const parallel = detectParallel(title, playerName);
     const grade  = gradeBucket(title);
     const yr     = yearInTitle(title);
 
@@ -1358,25 +1560,60 @@ function gradeBucket(title){
   if(t.includes("PSA 10")||t.includes("PSA10")) return "PSA10";
   if(t.includes("PSA 9")||t.includes("PSA9")) return "PSA9";
   if(t.includes("PSA")) return "OTHER_PSA";
+  // Non-PSA grading companies were never checked for, so a graded BGS/SGC/CGC/etc. card
+  // silently fell into the RAW bucket and inflated "raw" price stats everywhere they're used.
+  if(/\bBGS\b|\bBECKETT\b|\bSGC\b|\bCGC\b|\bHGA\b|\bISA\b|\bKSA\b|\bGMA\b|\bCSG\b|\bPGS\b/.test(t)) return "OTHER_GRADED";
   return "RAW";
 }
-function detectParallel(title){
-  const t = title.toLowerCase();
-  const pr = (title.match(/\/\s*(\d{1,4})/)||[])[1];
-  const suf = pr ? ` /${pr}` : "";
-  if(t.includes("superfractor")||t.includes("1/1")) return "Superfractor 1/1";
-  if(t.includes("red")&&pr) return `Red${suf}`;
-  if(t.includes("orange")&&pr) return `Orange${suf}`;
-  if(t.includes("gold")&&pr) return `Gold${suf}`;
-  if(t.includes("purple")&&pr) return `Purple${suf}`;
-  if(t.includes("blue")&&pr) return `Blue${suf}`;
-  if(t.includes("green")&&pr) return `Green${suf}`;
-  if(t.includes("x-fractor")||t.includes("xfractor")) return `X-Fractor${suf}`;
-  if(t.includes("shimmer")) return `Shimmer${suf}`;
-  if(t.includes("speckle")) return `Speckle${suf}`;
-  if(t.includes("wave")) return `Wave${suf}`;
-  if(t.includes("refractor")) return `Refractor${suf}`;
-  if(pr) return `Numbered /${pr}`;
+// Card parallels are read straight from whatever the eBay listing title says, rather
+// than bucketed into a fixed catalog of colors — sellers invent new finishes constantly
+// (Atomic, Taco, Independence Day, ...) and a fixed list either mislabels those as "Base"
+// or collapses distinct parallels into one bucket. We strip known boilerplate (set name,
+// grading, the player's own name, card-number codes) and treat the descriptive word(s)
+// left near the print run or finish keyword as the parallel name, verbatim.
+const PARALLEL_STOPWORDS = new Set([
+  "bowman","chrome","1st","first","edition","prospect","prospects","draft","baseball",
+  "topps","card","cards","rc","rookie","mlb","auto","autograph","autographs","signature",
+  "signatures","psa","bgs","sgc","gem","mint","nm","nmmt","graded","pop","ssp","sp",
+  "the","a","an","of","new","sealed","hot","d","numbered","low","print","run",
+]);
+const PARALLEL_FINISH_WORDS = ["refractor","x-fractor","xfractor","shimmer","speckle","wave","mojo","prizm","parallel"];
+const cleanParallelWord = w => w.replace(/^[#'".,]+|[#'".,!?]+$/g,"");
+const titleCaseWords = words => words.map(w=>/^[a-z]/.test(w)?w[0].toUpperCase()+w.slice(1):w).join(" ");
+function detectParallel(title, playerName){
+  const raw = title || "";
+  if(/superfractor|\b1\s*\/\s*1\b/i.test(raw)) return "Superfractor 1/1";
+
+  const nameWords = new Set((playerName||"").toLowerCase().split(/\s+/).filter(Boolean));
+  const isNoiseWord = w0 => {
+    const w = cleanParallelWord(w0);
+    const lw = w.toLowerCase();
+    if(!w) return true;
+    if(!/[A-Za-z0-9]/.test(w)) return true;
+    if(/^\d+(\.\d+)?$/.test(w)) return true;
+    if(/\d/.test(w) && /[A-Za-z]/.test(w)) return true; // card-number/grade codes like BCP-121, PSA10
+    if(nameWords.has(lw)) return true;
+    return PARALLEL_STOPWORDS.has(lw);
+  };
+
+  // Keep a "/123" print-run token intact even when it's glued to the preceding word.
+  const normalized = raw.replace(/(\S)\/(\d{1,4}\b)/g,"$1 /$2");
+  const tokens = normalized.replace(/#[A-Za-z0-9-]+/g,"").split(/\s+/).filter(Boolean);
+  const prIdx = tokens.findIndex(t=>/\/\d{1,4}$/.test(t));
+  const pr = prIdx>=0 ? (tokens[prIdx].match(/(\d{1,4})/)||[])[1] : null;
+
+  if(prIdx>=0){
+    const window = tokens.slice(Math.max(0,prIdx-4),prIdx).filter(w=>!isNoiseWord(w)).map(cleanParallelWord);
+    const descriptor = window.length ? titleCaseWords(window) : null;
+    return descriptor ? `${descriptor} /${pr}` : `Numbered /${pr}`;
+  }
+
+  const finishIdx = tokens.findIndex(t=>PARALLEL_FINISH_WORDS.includes(cleanParallelWord(t).toLowerCase()));
+  if(finishIdx>=0){
+    const window = tokens.slice(Math.max(0,finishIdx-2),finishIdx+1).filter(w=>!isNoiseWord(w)).map(cleanParallelWord);
+    if(window.length) return titleCaseWords(window);
+  }
+
   return "Base";
 }
 function yearInTitle(title){
@@ -1544,6 +1781,12 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
   const [rawFilter, setRawFilter] = React.useState("all");   // all | kept | excluded
   const [rawSearch, setRawSearch] = React.useState("");
   const [rawSort, setRawSort] = React.useState("date-desc"); // field-dir
+  const [filterType, setFilterType] = React.useState("");         // narrows both tables below to one card type
+  const [filterParallel, setFilterParallel] = React.useState(""); // narrows both tables below to one parallel
+
+  // Each player can have a totally different set of types/parallels — drop any
+  // selection that no longer makes sense when switching players.
+  useEffect(()=>{ setFilterType(""); setFilterParallel(""); },[activePlayer]);
 
   // Load persisted prices from the database; migrate any legacy localStorage entries in once.
   React.useEffect(()=>{
@@ -1743,6 +1986,27 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
   const activeW = watchlist.find(w=>w.pid===activePlayer);
   const activeHistory = activePlayer ? (history[activePlayer]||[]) : [];
 
+  // Every distinct type/parallel this player's pull actually produced — whatever eBay's
+  // sold titles happen to contain, not a fixed list — so the filter dropdowns below only
+  // ever offer choices that exist in the data.
+  const typeOptions = useMemo(()=>{
+    if(!activePData) return [];
+    return [...new Set(activePData.rawComps.map(c=>c.type))].filter(Boolean).sort();
+  },[activePData]);
+  const parallelOptions = useMemo(()=>{
+    if(!activePData) return [];
+    return [...new Set(activePData.rawComps.map(c=>c.parallel))].filter(Boolean).sort();
+  },[activePData]);
+
+  // Line items narrowed to the selected type/parallel, used by the price-breakdown table.
+  const visibleLineItems = useMemo(()=>{
+    if(!activePData) return [];
+    let list = activePData.lineItems;
+    if(filterType) list = list.filter(li=>li.type===filterType);
+    if(filterParallel) list = list.filter(li=>li.parallel===filterParallel);
+    return list;
+  },[activePData, filterType, filterParallel]);
+
   // Filtered/sorted view over the active pull's raw comps. Keeps the same object
   // references as activePData.rawComps so indexOf() below can recover the real index.
   const visibleRawComps = useMemo(()=>{
@@ -1750,6 +2014,8 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
     let list = activePData.rawComps;
     if(rawFilter==="kept") list = list.filter(c=>c.kept);
     else if(rawFilter==="excluded") list = list.filter(c=>!c.kept);
+    if(filterType) list = list.filter(c=>c.type===filterType);
+    if(filterParallel) list = list.filter(c=>c.parallel===filterParallel);
     if(rawSearch.trim()){
       const q = rawSearch.trim().toLowerCase();
       list = list.filter(c=>(c.title||"").toLowerCase().includes(q));
@@ -1765,7 +2031,7 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
       return (ad-bd)*mul;
     });
     return list;
-  },[activePData, rawFilter, rawSearch, rawSort]);
+  },[activePData, rawFilter, rawSearch, rawSort, filterType, filterParallel]);
 
   // Token error banner
   const TOKEN_ERRORS = EBAY_TOKEN_ERRORS;
@@ -1844,9 +2110,24 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
             )
           ),
 
+          // Type/parallel filters — apply to both the line-items table and raw comps below,
+          // so types or parallels the user doesn't want to see can be hidden instead of
+          // always showing every value the title parser picks up.
+          (typeOptions.length>0 || parallelOptions.length>0) && e("div",{style:{display:"flex",gap:8,flexWrap:"wrap",marginBottom:16}},
+            e("select",{value:filterType,onChange:ev=>setFilterType(ev.target.value),style:{background:"#111",border:`1px solid ${filterType?"#4FC3F7":"#1e1e1e"}`,borderRadius:5,padding:"6px 8px",color:filterType?"#fff":"#555",fontSize:10,cursor:"pointer"}},
+              e("option",{value:""},"All Types"),...typeOptions.map(t=>e("option",{key:t,value:t},t))
+            ),
+            e("select",{value:filterParallel,onChange:ev=>setFilterParallel(ev.target.value),style:{background:"#111",border:`1px solid ${filterParallel?"#4FC3F7":"#1e1e1e"}`,borderRadius:5,padding:"6px 8px",color:filterParallel?"#fff":"#555",fontSize:10,cursor:"pointer"}},
+              e("option",{value:""},"All Parallels"),...parallelOptions.map(p=>e("option",{key:p,value:p},p))
+            ),
+            (filterType||filterParallel) && e("button",{onClick:()=>{setFilterType("");setFilterParallel("");},style:{padding:"6px 10px",background:"#141414",border:"1px solid #2a2a2a",borderRadius:5,color:"#888",fontSize:10,cursor:"pointer"}},"Clear filters")
+          ),
+
           // Line items table
           !viewRaw && e("div",{style:{background:"#0d0d0d",border:"1px solid #1a1a1a",borderRadius:10,padding:16,marginBottom:16}},
-            e("p",{style:{fontFamily:"monospace",fontSize:9,letterSpacing:2,color:"#444",margin:"0 0 12px"}},"BOWMAN 1ST · PRICE BREAKDOWN"),
+            e("p",{style:{fontFamily:"monospace",fontSize:9,letterSpacing:2,color:"#444",margin:"0 0 12px"}},
+              `BOWMAN 1ST · PRICE BREAKDOWN${(filterType||filterParallel)?` · showing ${visibleLineItems.length} of ${activePData.lineItems.length}`:""}`
+            ),
             e("div",{style:{overflowX:"auto"}},
               e("table",{style:{width:"100%",fontSize:11,minWidth:700}},
                 e("thead",null,e("tr",{style:{background:"#0a0a0a"}},
@@ -1855,7 +2136,7 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
                   )
                 )),
                 e("tbody",null,
-                  activePData.lineItems
+                  [...visibleLineItems]
                     .sort((a,b)=>b.stats.count-a.stats.count)
                     .map((li,i)=>{
                       const isAuto = li.auto==="Auto";
@@ -1927,7 +2208,9 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
                 e("tbody",null,
                   // Show last 20 snapshots, most recent first
                   [...activeHistory].reverse().slice(0,20).flatMap((snap,si) =>
-                    snap.lineItems.map((li,i) =>
+                    snap.lineItems
+                      .filter(li=>(!filterType||li.type===filterType)&&(!filterParallel||li.parallel===filterParallel))
+                      .map((li,i) =>
                       e("tr",{key:`${si}-${i}`,style:{background:i%2===0&&si%2===0?"transparent":"#080808"}},
                         e("td",{style:{padding:"4px 8px",color:"#555",borderBottom:"1px solid #111",whiteSpace:"nowrap",fontSize:9}},
                           new Date(snap.pulledAt).toLocaleDateString()
@@ -1989,7 +2272,7 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
                             updateComp(idx,{kept:true,
                               auto:isAuto(c.title||"")?"Auto":"Non-Auto",
                               type:cardType(c.title||""),
-                              parallel:detectParallel(c.title||""),
+                              parallel:detectParallel(c.title||"",activeW?.name),
                               grade:gradeBucket(c.title||""),
                               yr:c.yr??yearInTitle(c.title||""),
                             });
@@ -2015,7 +2298,7 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
                       e("td",{style:{padding:"4px 8px",borderBottom:"1px solid #111"}},
                         e("select",{value:c.grade||"RAW",onChange:ev=>updateComp(idx,{grade:ev.target.value}),
                           style:{background:"#0a0a0a",border:"1px solid #222",borderRadius:4,color:"#ccc",fontSize:9,padding:"2px 2px"}},
-                          ["RAW","PSA9","PSA10","OTHER_PSA"].map(g=>e("option",{key:g,value:g},g))
+                          ["RAW","PSA9","PSA10","OTHER_PSA","OTHER_GRADED"].map(g=>e("option",{key:g,value:g},g))
                         )
                       ),
                       e("td",{style:{padding:"4px 8px",borderBottom:"1px solid #111"}},
@@ -2046,8 +2329,8 @@ function PricesTab({watchlist, bios, clientId, clientSecret, tokenHealth, collec
 }
 
 // ── Player Jump Menu ─────────────────────────────────────────────────────────
-// TAB INDICES: 0=Watchlist 1=Prospects 2=Statcast 3=FanGraphs 4=Prices 5=CardGrader
-const TAB_IDX = {WATCHLIST:0,MY_COLLECTION:1,PROSPECTS:2,STATCAST:3,FANGRAPHS:4,PRICES:5,CARD_GRADER:6};
+// TAB INDICES: 0=Watchlist 1=Prospects 2=Statcast 3=FanGraphs 4=Prices 5=CardGrader 6=TopProspects
+const TAB_IDX = {WATCHLIST:0,MY_COLLECTION:1,PROSPECTS:2,STATCAST:3,FANGRAPHS:4,PRICES:5,CARD_GRADER:6,TOP_PROSPECTS:7};
 
 function JumpMenu({player, currentTab, onJump, onClose, watchlist}){
   const isWatched = watchlist && player?.pid && watchlist.find(w=>w.pid===player.pid);
@@ -2367,13 +2650,14 @@ function AddToCollectionPanel({li, pid, onSave, onCancel}){
 }
 
 // ── ROOT ──────────────────────────────────────────────────────────────────────
-const TABS=["WATCHLIST","MY COLLECTION","PROSPECTS","STATCAST","FANGRAPHS","PRICES","CARD GRADER"];
+const TABS=["WATCHLIST","MY COLLECTION","PROSPECTS","STATCAST","FANGRAPHS","PRICES","CARD GRADER","TOP PROSPECTS"];
 
 function App(){
   const [tab,setTab]=useState(0);
   const [bios,setBios]=useState([]);
   const [hitting,setHitting]=useState([]);
   const [fg,setFg]=useState([]);
+  const [fgImporting,setFgImporting]=useState(false);
   const [statcast,setStatcast]=useState([]);
   const [watchlist,setWatchlist]=useState(WATCHLIST_DEFAULT);
   const [gradeTarget,setGradeTarget]=useState(null);
@@ -2435,13 +2719,26 @@ function App(){
           setBios(mergeBios(rawBios,liveBios));
           setHitting(mergeHitting(allHit,liveHit));
           setStatcast(mergeSc(rawSc,liveSc));
-          // Merge FG scouting data with the embedded baseline — a plain replace would
-          // mean the baseline prospect rankings vanish entirely after the first CSV import.
-          const storedFg=await store.get("milb-fg-live");
-          const liveFg=storedFg?.value?JSON.parse(storedFg.value):[];
-          setFg(mergeFg(rawFg,liveFg));
         }catch{
-          setBios(rawBios);setHitting(allHit);setStatcast(rawSc);setFg(rawFg);
+          setBios(rawBios);setHitting(allHit);setStatcast(rawSc);
+        }
+
+        // FanGraphs rankings: the database is the source of truth so a fresh CSV import
+        // can fully replace stale rows (e.g. a player who has since made their MLB debut)
+        // instead of the embedded baseline forever resurrecting them on every page load.
+        try{
+          const dbFg=await apiListFangraphs();
+          if(dbFg.length){
+            setFg(dbFg);
+          }else{
+            const storedFg=await store.get("milb-fg-live");
+            const liveFg=storedFg?.value?JSON.parse(storedFg.value):[];
+            const seed=liveFg.length?liveFg:rawFg;
+            setFg(seed);
+            apiReplaceFangraphs(seed).then(()=>{if(storedFg?.value) store.del("milb-fg-live");}).catch(()=>{});
+          }
+        }catch{
+          setFg(rawFg);
         }
 
         // Load watchlist from the database; migrate any legacy localStorage entries in once.
@@ -2556,15 +2853,6 @@ function App(){
     const key=s=>`${s.id||s.n}|${s.yr}`;
     const map=new Map(base.map(s=>[key(s),s]));
     for(const s of live) map.set(key(s),{...s,liveRefreshed:true});
-    return [...map.values()];
-  }
-  // FanGraphs CSV rows carry no MLB pid, so dedupe/merge by normalized player name —
-  // a fresh CSV import should update known prospects and add new ones, not replace
-  // the whole scouting list with whatever this one file happens to contain.
-  function mergeFg(base,live){
-    const key=p=>norm(p.n);
-    const map=new Map(base.map(p=>[key(p),p]));
-    for(const p of live) map.set(key(p),{...map.get(key(p))||{},...p});
     return [...map.values()];
   }
 
@@ -2733,7 +3021,7 @@ function App(){
   const handleFgImport=ev=>{
     const file=ev.target.files[0];if(!file)return;
     const reader=new FileReader();
-    reader.onload=e=>{
+    reader.onload=async e=>{
       const lines=e.target.result.split("\n").filter(Boolean);
       const headers=lines[0].split(",").map(h=>h.trim().replace(/"/g,""));
       const rows=lines.slice(1).map(line=>{
@@ -2741,13 +3029,18 @@ function App(){
         const obj={};headers.forEach((h,i)=>obj[h]=vals[i]||null);
         return{n:obj.Name||"",pos:obj.Pos||"",org:obj.Org||"",rk:parseFloat(obj["Top 100"])||null,age:parseFloat(obj.Age)||null,hit:obj.Hit||"",pwr_g:obj["Game Pwr"]||"",pwr_r:obj["Raw Pwr"]||"",spd:obj.Spd||"",fld:obj.Fld||"",fv:obj.FV||"",hh:parseFloat(obj["Hard Hit%"])||null,cs:obj["Con Style"]||""};
       }).filter(r=>r.n);
-      setFg(prev=>{
-        // Merge into whatever's already loaded — a straight replace would drop every
-        // previously imported prospect that this particular CSV doesn't also list.
-        const merged=mergeFg(prev,rows);
-        store.set("milb-fg-live", JSON.stringify(merged));
-        return merged;
-      });
+      // Each import is a full snapshot of the current FanGraphs export — replace the
+      // whole dataset in the database rather than merging, so a player who drops out
+      // of the list (e.g. after an MLB debut) actually disappears.
+      setFgImporting(true);
+      try{
+        const replaced=await apiReplaceFangraphs(rows);
+        setFg(replaced);
+      }catch(err){
+        alert("Error saving FanGraphs import: "+err.message);
+      }finally{
+        setFgImporting(false);
+      }
     };
     reader.readAsText(file);
   };
@@ -2923,9 +3216,10 @@ function App(){
     tab===1&&e(CollectionTab,{collection,setCollection,watchlist,bios,prices,onJump:(p)=>setJumpMenu({player:p,currentTab:1}),autoFilterPid:collectionFilter}),
     tab===2&&e(ProspectsTab,{bios,hitting,onAddToWatchlist,onLiveRefreshAll:handleLiveRefreshAll,refreshing,autoSelectId:prospectFilter,onJump:(p)=>setJumpMenu({player:p,currentTab:2})}),
     tab===3&&e(StatcastTab,{statcast,bios,onImportStatcast:handleImportStatcast,autoFilter:statcastFilter,onJump:(p)=>setJumpMenu({player:p,currentTab:3})}),
-    tab===4&&e(React.Fragment,null,e("input",{ref:fgRef,type:"file",accept:".csv",style:{display:"none"},onChange:handleFgImport}),e(FangraphsTab,{fg,onImport:()=>fgRef.current.click(),onJump:(p)=>setJumpMenu({player:p,currentTab:4}),autoFilter:fgFilter})),
+    tab===4&&e(React.Fragment,null,e("input",{ref:fgRef,type:"file",accept:".csv",style:{display:"none"},onChange:handleFgImport}),e(FangraphsTab,{fg,importing:fgImporting,onImport:()=>fgRef.current.click(),onJump:(p)=>setJumpMenu({player:p,currentTab:4}),autoFilter:fgFilter})),
     tab===5&&e(PricesTab,{watchlist,bios,clientId,clientSecret,tokenHealth,collection,setCollection,appPrices:prices,setAppPrices:setPrices,onJump:(p)=>setJumpMenu({player:p,currentTab:5}),autoSelectPid:priceFilter}),
     tab===6&&e(CardGraderTab,{initialPlayer:gradeTarget}),
+    tab===7&&e(TopProspectsTab,{fg,clientId,clientSecret,tokenHealth}),
     showSettings&&e(SettingsModal,{clientId,clientSecret,setClientId,setClientSecret,onClose:()=>setShowSettings(false)}),
     jumpMenu&&e(JumpMenu,{player:jumpMenu.player,currentTab:jumpMenu.currentTab,watchlist,onJump:handleJump,onClose:()=>setJumpMenu(null)}),
     showUpdatePanel&&e("div",{style:{position:"fixed",bottom:20,right:20,background:"#0d0d0d",border:"1px solid #1a1a1a",borderRadius:10,padding:16,zIndex:200,width:320,boxShadow:"0 4px 24px rgba(0,0,0,0.6)"}},
